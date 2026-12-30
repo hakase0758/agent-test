@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>ShizuBits | BLE通信テスト</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;background:#eef4f7;color:#102b40;font:16px/1.55 -apple-system,sans-serif;max-width:490px;padding:24px 16px}
+header,nav{display:flex;align-items:center;justify-content:space-between;gap:10px}header{font-weight:800;font-size:21px}small,summary{font-size:13px;color:#426079}section{background:white;border-radius:22px;padding:20px;margin:18px 0;box-shadow:0 6px 20px #213a5009}h1{font-size:24px;margin:10px 0 4px}p{margin:6px 0 16px;overflow-wrap:anywhere}button{border:none;border-radius:14px;min-height:50px;padding:12px;font:bold 16px -apple-system,sans-serif;background:#1357a1;color:white;flex:1}button:disabled{background:#e4edf3!important;color:#788993}#send{margin-top:12px;width:100%;background:#007265}#off{background:#f1f4f8;color:#32526b;flex:.55}#log{white-space:pre-wrap;overflow-wrap:anywhere;font:14px/1.75 ui-monospace,monospace}#clear{font-size:13px;min-height:40px;flex:none;background:none;color:#1357a1}summary{padding:12px 0}label{display:block;padding-bottom:12px}#status[data-pass=yes]{color:#007265}
+</style>
+<header>ShizuBits <small>iPhone　/　v0.02</small></header>
+<section><small>BLUETOOTH LE　·　通信テスト</small>
+<div role="status"><h1 id="status">未接続</h1><p id="hint">Windowsで「待受開始」を押してから、PCを検索してください。</p></div>
+<nav><button id="scan">PCを検索</button><button id="off" disabled>切断</button></nav>
+<button id="send" disabled>「こんにちは」を送信</button>
+<details><summary>PCが見つからない場合</summary>
+<p>広告が Started / Success か確認してください。待受は5分で終了します。再開しても見つからない場合は、下の設定で自分のPCだけを選択してください。</p>
+<label><input type="checkbox" id="all"> すべてのBLE機器から選ぶ</label></details></section>
+<section><nav><strong>通信履歴</strong><button id="clear">消去</button></nav><div id="log">まだ通信していません</div></section>
+<small>固定文のみの試験です。PC操作や本人認証は行いません。通信中はこの画面を開いたままにしてください。</small>
+<script>
+'use strict';
+const service='814ca5e0-e7b2-4436-a97b-6791c5e61002',channel='814ca5e1-e7b2-4436-a97b-6791c5e61002';
+const el=id=>document.getElementById(id);
+let device, characteristic, epoch=0, seq=0, lines=[];
+function log(s){
+ lines.unshift(new Date().toTimeString().slice(0,8)+'  '+s);
+ lines.length=Math.min(lines.length,40);el('log').textContent=lines.join('\n');
+}
+function state(title,hint,phase='idle'){
+ el('status').textContent=title;el('status').dataset.pass=title==='往復成功'?'yes':'no';
+ el('hint').textContent=hint; el('scan').disabled=el('all').disabled=phase!=='idle';
+ el('send').disabled=phase!=='ready';el('off').disabled=phase==='idle';
+}
+function stop(msg='切断しました',tip='再接続するにはPCを検索してください。'){
+ epoch++;const d=device;device=characteristic=null;
+ if(d){d.removeEventListener('gattserverdisconnected',lost);try{d.gatt.disconnect()}catch{}}
+ state(msg,tip);log(msg+' '+tip);
+}
+function lost(){stop('接続が切れました')}
+async function limit(p,ms){
+ let t;try{return await Promise.race([p,new Promise((_,reject)=>{t=setTimeout(()=>reject(Error('時間切れ')),ms)})])}finally{clearTimeout(t)}
+}
+el('scan').onclick=async()=>{
+ if(!navigator.bluetooth?.requestDevice)return stop('BLEを利用できません','BluefyでHTTPSのページを開き、Bluetoothを許可してください。');
+ const id=++epoch;let step='検索';
+ state('PCを選択','自分のPCだけを選んでください。','busy');
+ try{
+  const d=await navigator.bluetooth.requestDevice(el('all').checked?{acceptAllDevices:true,optionalServices:[service]}:{filters:[{services:[service]}],optionalServices:[service]});
+  if(id!==epoch)return;
+  device=d;d.addEventListener('gattserverdisconnected',lost);
+  step='接続';state('接続中',d.name||'ShizuBits PC','busy');
+  const server=await limit(d.gatt.connect(),15000);
+  if(id!==epoch){if(device!==d)d.gatt.disconnect();return}
+  step='サービス取得';const s=await limit(server.getPrimaryService(service),8000);
+  if(id!==epoch)return;
+  step='特性取得';const c=await limit(s.getCharacteristic(channel),8000);
+  if(id!==epoch)return;
+  characteristic=c;state('接続済み',d.name||'ShizuBits PC','ready');log('接続済み '+(d.name||'PC'));
+ }catch(e){if(id===epoch)stop(step+'を終了',String(e.message||e))}
+};
+const frame=(n,s)=>new Uint8Array([n>>8,n&255,...new TextEncoder().encode(s)]);
+el('send').onclick=async()=>{
+ const id=epoch,c=characteristic;if(!c)return;
+ seq=(seq+1)&65535;const tag='#'+seq, tx=frame(seq,'こんにちは'),expected=frame(seq,'受信しました');
+ let step='書き込み';state('通信中',tag+'　返信を待っています','busy');
+ try{
+  const write=c.writeValueWithResponse||c.writeValue;
+  await limit(write.call(c,tx),8000);if(id!==epoch)return;
+  log(tag+' こんにちは → PC');step='読み取り';
+  const v=await limit(c.readValue(),8500);if(id!==epoch)return;
+  const bytes=new Uint8Array(v.buffer,v.byteOffset,v.byteLength);
+  if(bytes.length!==20||!expected.every((b,i)=>b===bytes[i]))throw Error('返信番号または本文が一致しません');
+  log(tag+' 受信しました ← PC');state('往復成功','「受信しました」 '+tag+'　'+(device.name||'PC'),'ready');
+ }catch(e){if(id===epoch)stop(step+'失敗',String(e.message||e)+'　PCの待受状態を確認してください。')}
+};
+el('off').onclick=()=>stop();
+el('clear').onclick=()=>{lines=[];el('log').textContent='履歴はありません'};
+window.addEventListener('pagehide',()=>stop());
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&device)stop()});
+</script></html>
